@@ -15,7 +15,7 @@ export interface LegPose {
   footForward: Vector3 | null
 }
 export interface LegMeasurement { pose: LegPose | null; tracking: ArmTracking }
-export interface LegBaseline { length: number; ankleOffset: Vector3; footForward: Vector3 | null }
+export interface LegBaseline { length: number; ankleOffset: Vector3; footForward: Vector3 | null; kneeBend?: number }
 export interface LegCalibration { left: LegBaseline; right: LegBaseline }
 export interface LowerBodyMeasurement {
   left: LegMeasurement
@@ -54,7 +54,14 @@ export function readLowerBodyPose(world: readonly Landmark[], image: readonly La
 export function isStandingLeg(pose: LegPose): boolean {
   const upper = pose.knee.clone().sub(pose.hip).normalize()
   const lower = pose.ankle.clone().sub(pose.knee).normalize()
-  return upper.dot(lower) >= Math.cos(15 * Math.PI / 180) && (pose.hip.y - pose.ankle.y) / pose.length > 0.88
+  // Monocular depth can report a small bend even with visibly straight knees.
+  return upper.dot(lower) >= Math.cos(30 * Math.PI / 180) && (pose.hip.y - pose.ankle.y) / pose.length > 0.88
+}
+
+export function legKneeBend(pose: LegPose): number {
+  const upper = pose.knee.clone().sub(pose.hip).normalize()
+  const lower = pose.ankle.clone().sub(pose.knee).normalize()
+  return Math.acos(clamp(upper.dot(lower), -1, 1)) * 180 / Math.PI
 }
 
 export function captureLegCalibration(samples: readonly (LowerBodyMeasurement | undefined)[]): LegCalibration | undefined {
@@ -70,10 +77,51 @@ export function captureLegCalibration(samples: readonly (LowerBodyMeasurement | 
     if (poses.some((pose) => Math.abs(pose.length - length) > length * 0.1 || pose.ankle.clone().sub(pose.hip).distanceTo(firstOffset) > length * 0.04)) return undefined
     const ankleOffset = poses.reduce((sum, pose) => sum.add(pose.ankle.clone().sub(pose.hip)), new Vector3()).multiplyScalar(1 / poses.length)
     const footForward = poses.every((pose) => pose.footForward) ? poses.reduce((sum, pose) => sum.add(pose.footForward!), new Vector3()).normalize() : null
-    return { length, ankleOffset, footForward }
+    const kneeBend = poses.reduce((sum, pose) => sum + legKneeBend(pose), 0) / poses.length
+    return { length, ankleOffset, footForward, kneeBend }
   }
   const left = baseline('left'), right = baseline('right')
   return left && right ? { left, right } : undefined
+}
+
+export interface LegCalibrationFeedback {
+  phase: 'waiting' | 'holding' | 'complete'
+  progress: number
+  message: string
+  baseline?: LegCalibration
+}
+
+export class LegCalibrationCapture {
+  private samples: { measurement: LowerBodyMeasurement; timestamp: number }[] = []
+
+  reset(message = 'Stand straight with both feet flat and in view.'): LegCalibrationFeedback {
+    this.samples = []
+    return { phase: 'waiting', progress: 0, message }
+  }
+
+  push(measurement: LowerBodyMeasurement | undefined, timestamp: number, now: number): LegCalibrationFeedback {
+    if (!measurement || !Number.isFinite(timestamp) || now < timestamp || now - timestamp > 300) return this.reset('Waiting for fresh camera frames…')
+    for (const side of SIDES) {
+      const leg = measurement[side]
+      if (!leg.pose || leg.tracking.quality !== 'reliable') return this.reset(`${side === 'left' ? 'Left' : 'Right'} leg: ${leg.tracking.reason}.`)
+      if (!isStandingLeg(leg.pose)) return this.reset('Stand straight with relaxed knees and both feet on the floor.')
+    }
+    const last = this.samples.at(-1)
+    if (last && timestamp <= last.timestamp) return this.feedback()
+    if (last && timestamp - last.timestamp > 300) this.samples = []
+    const candidate = [...this.samples, { measurement, timestamp }]
+    if (!captureLegCalibration(candidate.map((sample) => sample.measurement))) return this.reset('Keep both feet level and hold still. Starting again…')
+    this.samples = candidate
+    if (timestamp - this.samples[0].timestamp >= 2000 && this.samples.length >= 12) {
+      return { phase: 'complete', progress: 1, message: 'Both legs calibrated. Move one leg at a time.', baseline: captureLegCalibration(this.samples.map((sample) => sample.measurement)) }
+    }
+    return this.feedback()
+  }
+
+  private feedback(): LegCalibrationFeedback {
+    const elapsed = this.samples.length > 1 ? this.samples.at(-1)!.timestamp - this.samples[0].timestamp : 0
+    return { phase: 'holding', progress: Math.min(0.99, elapsed / 2000), message: 'Hold still for two seconds. Your arms can stay down.' }
+  }
 }
 
 /** Analytic two-bone IK with a stable knee bend plane and a bounded ankle reach. */
@@ -105,6 +153,7 @@ export interface LegRig {
   pose: LegPose | null
   reliable: boolean
   lastSeen: number
+  liftSince: number | null
 }
 export interface LowerBodyRig {
   pelvis: Object3D
@@ -119,7 +168,7 @@ export interface LowerBodyRig {
 export function createLegRig(upper: Object3D, lower: Object3D, foot: Object3D): LegRig {
   const hipPosition = upper.getWorldPosition(new Vector3()), kneePosition = lower.getWorldPosition(new Vector3()), ankle = foot.getWorldPosition(new Vector3())
   if (![hipPosition.distanceTo(kneePosition), kneePosition.distanceTo(ankle)].every((length) => Number.isFinite(length) && length > 0.02)) throw new Error('The character has invalid leg lengths.')
-  return { upper, lower, foot, upperAxis: lower.position.clone().normalize(), lowerAxis: foot.position.clone().normalize(), upperLength: hipPosition.distanceTo(kneePosition), lowerLength: kneePosition.distanceTo(ankle), homeAnkle: ankle.clone(), flatRotation: foot.getWorldQuaternion(new Quaternion()), ankleTarget: ankle.clone(), planted: true, pose: null, reliable: false, lastSeen: -Infinity }
+  return { upper, lower, foot, upperAxis: lower.position.clone().normalize(), lowerAxis: foot.position.clone().normalize(), upperLength: hipPosition.distanceTo(kneePosition), lowerLength: kneePosition.distanceTo(ankle), homeAnkle: ankle.clone(), flatRotation: foot.getWorldQuaternion(new Quaternion()), ankleTarget: ankle.clone(), planted: true, pose: null, reliable: false, lastSeen: -Infinity, liftSince: null }
 }
 
 export function createLowerBodyRig(pelvis: Object3D, first: LegRig, second: LegRig): LowerBodyRig {
@@ -133,7 +182,7 @@ export function updateLowerBodyRig(rig: LowerBodyRig, measurement: LowerBodyMeas
   if (baseline !== rig.baseline) {
     rig.baseline = baseline
     rig.lastSeen = -Infinity
-    for (const side of SIDES) { rig[side].lastSeen = -Infinity; rig[side].pose = null; rig[side].planted = true }
+    for (const side of SIDES) { rig[side].lastSeen = -Infinity; rig[side].pose = null; rig[side].planted = true; rig[side].liftSince = null }
   }
   const fresh = now >= timestamp && now - timestamp <= 300
   const valid = (side: 'left' | 'right') => Boolean(fresh && baseline && measurement?.[side].pose)
@@ -166,8 +215,13 @@ export function updateLowerBodyRig(rig: LowerBodyRig, measurement: LowerBodyMeas
       const source = leg.pose!, start = baseline![side]
       const offset = source.ankle.clone().sub(source.hip).sub(start.ankleOffset).multiplyScalar(length / start.length)
       const rise = Math.max(0, rig.targetY - rig.homePelvis.y + offset.y)
-      if (leg.planted && bothVisible && leg.reliable && rise > length * 0.075) leg.planted = false
-      else if (!leg.planted && rise < length * 0.035) leg.planted = true
+      if (leg.planted && bothVisible && leg.reliable && rise > length * 0.025) {
+        if (leg.liftSince === null) leg.liftSince = timestamp
+        if (timestamp - leg.liftSince >= 120) { leg.planted = false; leg.liftSince = null }
+      } else {
+        leg.liftSince = null
+        if (!leg.planted && rise < length * 0.012) leg.planted = true
+      }
       if (!leg.planted) {
         goal.x += clamp(offset.x, -length * 0.25, length * 0.25)
         goal.z += clamp(offset.z, -length * 0.3, length * 0.3)
@@ -177,7 +231,7 @@ export function updateLowerBodyRig(rig: LowerBodyRig, measurement: LowerBodyMeas
       const bend = source.knee.clone().sub(source.hip)
       bend.addScaledVector(axis, -bend.dot(axis))
       if (bend.length() > source.length * 0.03 && bend.z > 0) pole.copy(bend.normalize())
-    } else leg.planted = true
+    } else { leg.planted = true; leg.liftSince = null }
     leg.ankleTarget.lerp(goal, blend)
     leg.ankleTarget.y = Math.max(leg.homeAnkle.y, leg.ankleTarget.y)
     if (active && !leg.planted && leg.pose!.footForward && baseline![side].footForward) {

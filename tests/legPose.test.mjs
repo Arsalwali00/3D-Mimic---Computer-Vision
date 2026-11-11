@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Bone, Group, Quaternion, Vector3 } from 'three'
-import { captureLegCalibration, createLegRig, createLowerBodyRig, isStandingLeg, readLowerBodyPose, solveLegIK, updateLowerBodyRig } from '../src/tracking/legPose.ts'
+import { captureLegCalibration, createLegRig, createLowerBodyRig, isStandingLeg, LegCalibrationCapture, legKneeBend, readLowerBodyPose, solveLegIK, updateLowerBodyRig } from '../src/tracking/legPose.ts'
 
 function landmarks(mode='standing') {
   const points=Array.from({length:33},()=>new Vector3())
@@ -71,6 +71,50 @@ test('standing calibration accepts stable straight legs and rejects squatting, m
   assert.equal(captureLegCalibration([measurement(),shifted]),undefined)
 })
 
+test('relaxed standing with monocular knee depth error can calibrate both legs',()=>{
+  const input=measurement()
+  for(const [side,degrees] of [['left',19],['right',22]]) {
+    const leg=input[side].pose,half=degrees*Math.PI/360
+    leg.knee.set(leg.hip.x,-.45*Math.cos(half),.45*Math.sin(half))
+    leg.ankle.set(leg.hip.x,-.9*Math.cos(half),0)
+    assert.ok(isStandingLeg(leg))
+    assert.ok(Math.abs(legKneeBend(leg)-degrees)<1e-6)
+  }
+  const start=captureLegCalibration([input,input])
+  assert.ok(start)
+  assert.ok(Math.abs(start.left.kneeBend-19)<1e-6)
+  assert.ok(Math.abs(start.right.kneeBend-22)<1e-6)
+})
+
+test('leg-only calibration completes after two seconds of distinct frames without arm input',()=>{
+  const capture=new LegCalibrationCapture()
+  let result
+  for(let timestamp=0;timestamp<=2000;timestamp+=100) result=capture.push(measurement(),timestamp,timestamp)
+  assert.equal(result.phase,'complete')
+  assert.equal(result.progress,1)
+  assert.ok(result.baseline.left&&result.baseline.right)
+})
+
+test('leg calibration ignores duplicate frames and resets on stale, hidden, moving, or interrupted input',()=>{
+  const capture=new LegCalibrationCapture(),standing=measurement()
+  capture.push(standing,0,0)
+  for(let i=0;i<30;i++) assert.equal(capture.push(standing,100,100).phase,'holding')
+  assert.equal(capture.push(standing,100,100).progress,.05)
+  assert.equal(capture.push(standing,100,401).phase,'waiting')
+  capture.push(standing,500,500)
+  assert.equal(capture.push(standing,900,900).progress,0)
+  const hidden=measurement();hidden.left.pose=null;hidden.left.tracking={quality:'missing',reason:'Show your knee clearly',confidence:0}
+  assert.match(capture.push(hidden,1000,1000).message,/Left leg: Show your knee/)
+  assert.equal(capture.push(measurement('squat'),1100,1100).phase,'waiting')
+  capture.push(standing,1200,1200)
+  const shifted=measurement();shifted.right.pose.ankle.x+=.05
+  assert.equal(capture.push(shifted,1300,1300).phase,'waiting')
+  assert.equal(capture.reset().phase,'waiting')
+  let result
+  for(let timestamp=2000;timestamp<=4000;timestamp+=100) result=capture.push(standing,timestamp,timestamp)
+  assert.equal(result.phase,'complete')
+})
+
 test('analytic IK preserves bone lengths, bends knees forwards, and bounds unreachable targets',()=>{
   const hip=new Vector3(0,1,0)
   for(const ankle of [new Vector3(0,.2,0),new Vector3(.2,.35,.15),new Vector3(0,-10,0),hip.clone()]) {
@@ -119,14 +163,30 @@ test('foot planting uses separate lift and landing thresholds to resist flicker'
     const input=measurement();input.left.pose.ankle.y+=height
     return {...input,baseline:start}
   }
-  settle(body,lifted(.06))
+  settle(body,lifted(.015))
   assert.equal(body.left.planted,true)
-  settle(body,lifted(.08),3000)
+  settle(body,lifted(.03),3000)
   assert.equal(body.left.planted,false)
-  settle(body,lifted(.04),6000)
+  settle(body,lifted(.015),6000)
   assert.equal(body.left.planted,false)
-  settle(body,lifted(.02),9000)
+  settle(body,lifted(.005),9000)
   assert.equal(body.left.planted,true)
+})
+
+test('a short depth spike or repeated render of one camera frame cannot unplant a foot',()=>{
+  const body=rig(),start=baseline(),standing={...measurement(),baseline:start},lifted={...measurement(),baseline:start}
+  lifted.left.pose.ankle.y+=.03
+  settle(body,standing)
+  for(let now=3000;now<=3200;now+=16) updateLowerBodyRig(body,lifted,3000,now,16,120)
+  assert.equal(body.left.planted,true)
+  updateLowerBodyRig(body,standing,3210,3210,16,120)
+  updateLowerBodyRig(body,lifted,3300,3300,16,120)
+  updateLowerBodyRig(body,lifted,3400,3400,16,120)
+  assert.equal(body.left.planted,true)
+  updateLowerBodyRig(body,lifted,3430,3430,16,120)
+  assert.equal(body.left.planted,false)
+  assert.equal(body.right.planted,true)
+  assert.ok(body.left.ankleTarget.y>body.left.homeAnkle.y)
 })
 
 test('missing or stale tracking returns to standing without dragging a support foot upwards',()=>{

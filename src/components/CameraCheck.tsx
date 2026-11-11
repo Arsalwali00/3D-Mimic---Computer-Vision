@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { DrawingUtils, FaceLandmarker, FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision'
+import { DrawingUtils, FaceLandmarker, FilesetResolver, HandLandmarker, PoseLandmarker } from '@mediapipe/tasks-vision'
 import type { FaceLandmarkerResult } from '@mediapipe/tasks-vision'
 import { readArmPose } from '../tracking/armPose'
 import { readTorsoPose } from '../tracking/torsoPose'
 import type { ArmPoseFrame } from '../tracking/armPose'
 import { missingHead, readHeadPose } from '../tracking/headPose'
 import { readLowerBodyPose } from '../tracking/legPose'
+import { missingHands, readHandPose } from '../tracking/handPose'
+import { missingFaceExpressions, readFaceExpressions } from '../tracking/faceExpressions'
 
 export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) => void }) {
   const video = useRef<HTMLVideoElement>(null)
@@ -13,6 +15,7 @@ export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) =>
   const stream = useRef<MediaStream | null>(null)
   const tracker = useRef<PoseLandmarker | null>(null)
   const faceTracker = useRef<FaceLandmarker | null>(null)
+  const handTracker = useRef<HandLandmarker | null>(null)
   const animation = useRef(0)
   const generation = useRef(0)
   const [status, setStatus] = useState('Camera is off')
@@ -28,6 +31,8 @@ export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) =>
     tracker.current = null
     try { faceTracker.current?.close() } catch { /* Always finish camera cleanup. */ }
     faceTracker.current = null
+    try { handTracker.current?.close() } catch { /* Body tracking can outlive a failed hand task. */ }
+    handTracker.current = null
     if (video.current) video.current.srcObject = null
     const canvas = overlay.current
     canvas?.getContext('2d')?.clearRect(0, 0, canvas.width, canvas.height)
@@ -61,6 +66,7 @@ export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) =>
       if (session !== generation.current) { detector.close(); return }
       tracker.current = detector
       let headFrame = missingHead(performance.now(), 'Face tracker unavailable. Run npm run setup:assets and restart the camera.')
+      let expressionFrame = missingFaceExpressions(performance.now(), 'Face tracker unavailable. Run npm run setup:assets and restart the camera.')
       let facePoints: FaceLandmarkerResult['faceLandmarks'][number] = []
       setStatus('Loading face tracker…')
       try {
@@ -72,13 +78,28 @@ export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) =>
           minFacePresenceConfidence: 0.6,
           minTrackingConfidence: 0.6,
           outputFacialTransformationMatrixes: true,
-          outputFaceBlendshapes: false,
+          outputFaceBlendshapes: true,
         })
         if (session !== generation.current) { face.close(); return }
         faceTracker.current = face
         headFrame = missingHead(performance.now())
+        expressionFrame = missingFaceExpressions(performance.now())
       } catch {
         // Face setup is optional: a missing face asset must not disable body tracking.
+        if (session !== generation.current) return
+      }
+      let hands = missingHands(performance.now(), 'Hand tracker unavailable. Run npm run setup:assets and restart the camera.')
+      setStatus('Loading hand tracker…')
+      try {
+        const detector = await HandLandmarker.createFromOptions(files, {
+          baseOptions: { modelAssetPath: '/models/hand_landmarker.task' },
+          runningMode: 'VIDEO', numHands: 2,
+          minHandDetectionConfidence: 0.6, minHandPresenceConfidence: 0.6, minTrackingConfidence: 0.6,
+        })
+        if (session !== generation.current) { detector.close(); return }
+        handTracker.current = detector
+        hands = missingHands(performance.now())
+      } catch {
         if (session !== generation.current) return
       }
       const canvas = overlay.current!
@@ -106,21 +127,47 @@ export function CameraCheck({ onPose }: { onPose: (pose: ArmPoseFrame | null) =>
                 const faces = faceTracker.current.detectForVideo(element, timestamp)
                 facePoints = faces.faceLandmarks[0] ?? []
                 headFrame = readHeadPose(faces.facialTransformationMatrixes[0], facePoints, timestamp)
+                expressionFrame = readFaceExpressions(faces.faceBlendshapes[0]?.categories, facePoints, timestamp)
               } catch {
                 try { faceTracker.current.close() } catch { /* Body tracking remains available. */ }
                 faceTracker.current = null
                 facePoints = []
                 headFrame = missingHead(timestamp, 'Face tracking stopped. Restart the camera to try again.')
+                expressionFrame = missingFaceExpressions(timestamp, 'Face tracking stopped. Restart the camera to try again.')
               }
             }
-            onPose({ ...readArmPose(world, image, timestamp), torso: readTorsoPose(world, image), head: headFrame, legs: readLowerBodyPose(world, image) })
+            if (handTracker.current) {
+              try { hands = readHandPose(handTracker.current.detectForVideo(element, timestamp), image, timestamp) }
+              catch {
+                try { handTracker.current.close() } catch { /* Other tracking tasks remain active. */ }
+                handTracker.current = null
+                hands = missingHands(timestamp, 'Hand tracking stopped. Restart the camera to try again.')
+              }
+            }
+            onPose({ ...readArmPose(world, image, timestamp), torso: readTorsoPose(world, image), head: headFrame, legs: readLowerBodyPose(world, image), hands, face: expressionFrame })
             context.clearRect(0, 0, canvas.width, canvas.height)
             for (const landmarks of result.landmarks) {
               drawing.drawConnectors(landmarks, PoseLandmarker.POSE_CONNECTIONS, { color: '#a0e2ba', lineWidth: 3 })
               drawing.drawLandmarks(landmarks, { color: '#ffffff', radius: 3 })
+              for (const [joints, color] of [[[23, 25, 27, 29, 31], '#8bd3ff'], [[24, 26, 28, 30, 32], '#f1ce84']] as const) {
+                const [hip, knee, ankle, heel, toe] = joints
+                drawing.drawConnectors(landmarks, [{ start: hip, end: knee }, { start: knee, end: ankle }, { start: ankle, end: heel }, { start: heel, end: toe }, { start: ankle, end: toe }], { color, lineWidth: 4 })
+                drawing.drawLandmarks(joints.map((index) => landmarks[index]).filter(Boolean), { color, radius: 4 })
+              }
             }
             if (facePoints.length) drawing.drawConnectors(facePoints, FaceLandmarker.FACE_LANDMARKS_FACE_OVAL, { color: '#e6ce96', lineWidth: 1.5 })
-            setStatus(result.landmarks.length ? 'Body detected · tracking active' : headFrame.rotation ? 'Face detected · head tracking active' : 'Tracking active · step into view')
+            if (expressionFrame.pose) {
+              for (const connections of [FaceLandmarker.FACE_LANDMARKS_LEFT_EYE, FaceLandmarker.FACE_LANDMARKS_RIGHT_EYE, FaceLandmarker.FACE_LANDMARKS_LIPS]) drawing.drawConnectors(facePoints, connections, { color: '#a0e2ba', lineWidth: 1 })
+            }
+            for (const [side, color] of [['left', '#8bd3ff'], ['right', '#f1ce84']] as const) {
+              const points = hands[side].landmarks
+              if (points) {
+                const drawable = points.map((point) => ({ ...point, visibility: 1 }))
+                drawing.drawConnectors(drawable, HandLandmarker.HAND_CONNECTIONS, { color, lineWidth: 2 })
+                drawing.drawLandmarks(drawable, { color: '#ffffff', radius: 2 })
+              }
+            }
+            setStatus(result.landmarks.length ? 'Body detected · tracking active' : hands.left.pose || hands.right.pose ? 'Hands detected · tracking active' : headFrame.rotation ? 'Face detected · head tracking active' : 'Tracking active · step into view')
           }
           animation.current = requestAnimationFrame(frame)
         } catch (cause) {

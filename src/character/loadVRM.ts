@@ -2,11 +2,16 @@ import { Box3, Vector3 } from 'three'
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js'
 import { VRMLoaderPlugin, VRMUtils } from '@pixiv/three-vrm'
 import type { VRM } from '@pixiv/three-vrm'
+import type { VRMHumanBoneName } from '@pixiv/three-vrm'
+import { createHandRig, FINGERS } from '../tracking/handPose'
+import type { Finger } from '../tracking/handPose'
+import type { Object3D } from 'three'
 import type { ArmRig } from '../tracking/armPose'
 import { createArmRig } from '../tracking/armPose'
 import { createTorsoRig } from '../tracking/torsoPose'
 import { createHeadRig } from '../tracking/headPose'
 import { createLegRig, createLowerBodyRig } from '../tracking/legPose'
+import { createVRMFace } from './createVRMFace'
 
 export async function loadVRMCharacter(url = '/models/character.vrm') {
   const loader = new GLTFLoader()
@@ -45,6 +50,18 @@ export async function loadVRMCharacter(url = '/models/character.vrm') {
     // Pose-frame sides refer to the mirrored preview. Match the shoulder on that
     // screen side instead of copying the avatar's anatomical left/right labels.
     const arms: { left: ArmRig; right: ArmRig } = { left: anatomicalArms[0], right: anatomicalArms[1] }
+    const hand = (side: 'left' | 'right') => {
+      const wrist = vrm.humanoid.getNormalizedBoneNode(`${side}Hand`)!
+      const bones: Partial<Record<Finger, (Object3D | null)[]>> = {}
+      for (const finger of FINGERS) {
+        const name = finger === 'little' ? 'Little' : finger[0].toUpperCase() + finger.slice(1)
+        const segments = finger === 'thumb' ? ['Metacarpal', 'Proximal', 'Distal'] : ['Proximal', 'Intermediate', 'Distal']
+        bones[finger] = segments.map((segment) => vrm.humanoid.getNormalizedBoneNode(`${side}${name}${segment}` as VRMHumanBoneName))
+      }
+      return createHandRig(wrist, bones)
+    }
+    const handRigs = [hand('left'), hand('right')]
+    const hands = { left: handRigs.find((rig) => rig.wrist.parent === arms.left.lower)!, right: handRigs.find((rig) => rig.wrist.parent === arms.right.lower)! }
     const spine = vrm.humanoid.getNormalizedBoneNode('spine')
     const chest = vrm.humanoid.getNormalizedBoneNode('chest')
     const upperChest = vrm.humanoid.getNormalizedBoneNode('upperChest')
@@ -79,6 +96,8 @@ export async function loadVRMCharacter(url = '/models/character.vrm') {
       torso,
       head,
       legs,
+      hands,
+      face: createVRMFace(vrm.expressionManager),
       vrm,
       update: (seconds: number) => vrm.update(Math.max(0, Math.min(seconds, 0.05))),
     }

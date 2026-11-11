@@ -8,3 +8,12 @@ public/models/*.task
 .env
 .env.*
 !.env.example
+
+# Video exports and recordings
+exports/
+*.mp4
+*.webm
+*.mov
+*.mkv
+*.avi
+

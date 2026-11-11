@@ -3,6 +3,9 @@ import { createArmRig } from '../tracking/armPose'
 import { createTorsoRig } from '../tracking/torsoPose'
 import { createHeadRig } from '../tracking/headPose'
 import { createLegRig, createLowerBodyRig } from '../tracking/legPose'
+import { createHandRig, FINGERS } from '../tracking/handPose'
+import type { Finger, HandRig } from '../tracking/handPose'
+import { createFaceRig } from '../tracking/faceExpressions'
 
 /** An original, jointed robot built locally from primitives. No character download required. */
 export function createRobot() {
@@ -26,7 +29,18 @@ export function createRobot() {
   const headStart = root.children.length
   mesh(new THREE.SphereGeometry(0.23, 24, 16), shell, root, 0, 2.13)
   mesh(new THREE.BoxGeometry(0.32, 0.13, 0.08), visor, root, 0, 2.15, 0.195)
-  for (const x of [-0.075, 0.075]) mesh(new THREE.SphereGeometry(0.026, 12, 8), light, root, x, 2.15, 0.242)
+  const eyes = [-0.075, 0.075].map((x) => mesh(new THREE.SphereGeometry(0.026, 12, 8), light, root, x, 2.15, 0.242))
+  const mouth = mesh(new THREE.BoxGeometry(0.11, 0.016, 0.02), visor, root, 0, 2.045, 0.218)
+  const smileCurve = new THREE.QuadraticBezierCurve3(new THREE.Vector3(-0.07, 2.065, 0.22), new THREE.Vector3(0, 1.995, 0.245), new THREE.Vector3(0.07, 2.065, 0.22))
+  const smile = mesh(new THREE.TubeGeometry(smileCurve, 12, 0.009, 6, false), light, root, 0, 0)
+  smile.visible = false
+  const face = createFaceRig((weights) => {
+    eyes[0].scale.y = Math.max(0.06, 1 - weights.blinkLeft)
+    eyes[1].scale.y = Math.max(0.06, 1 - weights.blinkRight)
+    mouth.scale.y = 1 + weights.mouthOpen * 5
+    mouth.visible = weights.smile < 0.3 || weights.mouthOpen > 0.1
+    smile.visible = weights.smile >= 0.3 && weights.mouthOpen < 0.3
+  })
   const headParts = root.children.slice(headStart)
   mesh(new THREE.SphereGeometry(0.06, 16, 12), shell, root, 0, 1.48, 0.245)
 
@@ -54,6 +68,7 @@ export function createRobot() {
   }
   const leftLeg = leg(-0.14), rightLeg = leg(0.14)
 
+  const hands = {} as Record<'left' | 'right', HandRig>
   function arm(side: 'left' | 'right', x: number) {
     const upper = new THREE.Bone()
     upper.name = `${side}UpperArm`
@@ -69,8 +84,27 @@ export function createRobot() {
     mesh(new THREE.SphereGeometry(0.08, 16, 12), joints, lower, 0, 0)
     mesh(new THREE.CapsuleGeometry(0.06, 0.31, 6, 12), mint, lower, 0, -0.215)
     mesh(new THREE.SphereGeometry(0.065, 12, 8), joints, lower, 0, -0.43)
-    const hand = mesh(new THREE.SphereGeometry(0.075, 16, 12), shell, lower, 0, -0.5)
-    hand.scale.set(0.85, 1.3, 0.7)
+    const wrist = new THREE.Bone()
+    wrist.position.y = -0.43
+    lower.add(wrist)
+    mesh(new THREE.BoxGeometry(0.12, 0.1, 0.045), shell, wrist, 0, -0.045)
+    const bones = {} as Record<Finger, THREE.Bone[]>
+    const sign = side === 'left' ? 1 : -1
+    for (const [index, finger] of FINGERS.entries()) {
+      bones[finger] = []
+      let parent: THREE.Object3D = wrist
+      const length = finger === 'thumb' ? 0.035 : finger === 'little' ? 0.025 : 0.032
+      for (let segment = 0; segment < 3; segment++) {
+        const bone = new THREE.Bone()
+        bone.name = `${side}${finger}${segment}`
+        bone.position.set(segment === 0 ? sign * (finger === 'thumb' ? 0.065 : 0.045 - (index - 1) * 0.03) : 0, segment === 0 ? finger === 'thumb' ? -0.025 : -0.09 : -length, 0)
+        parent.add(bone)
+        mesh(new THREE.CapsuleGeometry(0.009, length - 0.018, 3, 6), shell, bone, 0, -length / 2)
+        bones[finger].push(bone)
+        parent = bone
+      }
+    }
+    hands[side] = createHandRig(wrist, bones)
     return createArmRig(upper, lower)
   }
 
@@ -96,5 +130,5 @@ export function createRobot() {
   neck.add(head)
   root.updateMatrixWorld(true)
   headParts.forEach((part) => head.attach(part))
-  return { root, arms, torso: createTorsoRig(spine, chest, shoulders), head: createHeadRig(head, neck), legs: createLowerBodyRig(hips, leftLeg, rightLeg) }
+  return { root, arms, hands, face, torso: createTorsoRig(spine, chest, shoulders), head: createHeadRig(head, neck), legs: createLowerBodyRig(hips, leftLeg, rightLeg) }
 }

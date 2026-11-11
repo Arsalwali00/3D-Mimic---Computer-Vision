@@ -2,6 +2,8 @@ import { Object3D, Quaternion, Vector3 } from 'three'
 import type { TorsoMeasurement } from './torsoPose'
 import type { HeadMeasurement } from './headPose'
 import type { LowerBodyMeasurement } from './legPose'
+import type { HandPoseFrame } from './handPose'
+import type { FaceMeasurement } from './faceExpressions'
 
 export interface Landmark {
   x: number
@@ -24,6 +26,8 @@ export interface ArmPoseFrame {
   torso?: TorsoMeasurement
   head?: HeadMeasurement
   legs?: LowerBodyMeasurement
+  hands?: HandPoseFrame
+  face?: FaceMeasurement
 }
 
 export interface ArmTracking {
